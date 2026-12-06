@@ -6,7 +6,7 @@
 
 ## View Full Research Report
 
-[Click Here to View the Full Analysis](https://ezramooree.github.io/MLB-Market-Efficiency/)
+**[Click Here to View the MLB Market Efficiency Analysis](https://ezramooree.github.io/MLB-Market-Efficiency/)**
 
 ## Project Overview
 
