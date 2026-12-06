@@ -1,0 +1,469 @@
+---
+title: "Can Team and Pitcher Stats Beat Kalshi? MLB Single-Game Win Probabilities"
+subtitle: "ISA491 methods only: logistic regression with BIC, classification trees, random forest, boosting, ROC/AUC and the bootstrap"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 4.8, dpi = 110)
+invisible(Sys.setlocale("LC_CTYPE", "C.UTF-8"))
+f3 <- function(x) formatC(x, format = "f", digits = 3)
+pct <- function(x, d = 1) paste0(formatC(100 * x, format = "f", digits = d), "%")
+```
+
+```{r packages}
+# install.packages(c("tree", "randomForest", "gbm", "pROC"))   # once, in the Console
+library(randomForest)
+library(gbm)
+library(pROC)
+# Classification trees use the class's tree() package. If it is not installed,
+# rpart() (the same CART algorithm with Gini splits) is used so the file still knits.
+use_tree_pkg <- requireNamespace("tree", quietly = TRUE)
+if (use_tree_pkg) library(tree) else library(rpart)
+```
+
+# 1. The question and the plan
+
+**Question:** before first pitch, what is the chance the **home team wins**? And are probabilities built
+from team and pitcher stats any better than the price on **Kalshi**, a prediction market where people trade
+real money on each game?
+
+A Kalshi "Yes" contract pays $1 if the team wins. If it costs 58¢, the market is saying about a **58% chance**.
+So Kalshi's price is a probability we can grade with the same tools as our own models.
+
+The target is **win or loss**, so this is **classification**:
+
+1. **Training data.** Every MLB regular-season game from 2015–2025 (2020 and 2024 are not included; see
+   Section 9), about 22,000 games. Each game is described **only with what was known before it started**:
+   each team's record, run differential and last-10 record so far that season, and each starting pitcher's
+   numbers from the **previous** season.
+2. **Split** those games **70% training / 30% validation** with `set.seed()`, the course way.
+3. **Fit** logistic regression with **BIC** stepwise selection, a **classification tree** (Gini, pruned by CV),
+   a **random forest**, and **boosting** (`gbm`, bernoulli, tree count by CV), and compare them on validation.
+4. **Test against Kalshi.** Every model, and Kalshi, predicts the same **2026 games from Aug 15 to the end of
+   the regular season**. These games were never used to fit or choose anything.
+5. **Grade** everyone with the course's classification measures: **misclassification rate, sensitivity,
+   specificity, ROC / AUC**, and **RMSE of the predicted probability** (actual = 1 for a home win, 0 for a loss).
+6. **Betting check.** Use the course's **expected-cost cutoff** idea: buy a side only when our probability says
+   the expected payoff beats the price plus Kalshi's fee. Use the **bootstrap** to see how much is luck.
+7. **Kalshi as an input.** Add Kalshi's price to a logistic regression and ask whether our model adds anything.
+
+# 2. Data
+
+```{r read-data}
+train_all <- read.csv("data/train_games_2015_2025.csv", stringsAsFactors = FALSE)
+test_df   <- read.csv("data/test_2026_kalshi_games.csv", stringsAsFactors = FALSE)
+c(training_games = nrow(train_all), kalshi_test_games = nrow(test_df))
+table(Season = train_all$yr)
+```
+
+**Sources** (pulled December 2026):
+
+* **2015–2025 games:** [Retrosheet](https://www.retrosheet.org) game logs (via the Chadwick Bureau mirror):
+  date, teams, final score and both starting pitchers.
+* **Pitcher seasons:** the [Lahman database](https://sabr.org/lahman-database/) `Pitching` table, matched to
+  Retrosheet IDs. For each starter we use his **prior-season** outs recorded, earned runs, hits + walks,
+  strikeouts − walks and batters faced (`h_p_*` = home starter, `a_p_*` = away starter).
+* **2026 games:** MLB's public Stats API (schedule, scores, probable starters, and each starter's 2025 totals).
+* **Kalshi:** series `KXMLBGAME` from Kalshi's public market-data API. For each game we kept the **home team's
+  "wins" contract** and its **bid, ask and last trade** in the last full hour **before** the scheduled start.
+  `k_result` is how the market settled.
+* Team form columns (`h_W`, `h_G`, `h_RD`, `h_L10w`, ...) are counted **before** each game: wins, games, run
+  differential, and wins in the last (up to) 10 games, all that season. They were computed the same way for
+  the training and test games.
+
+Columns are prefixed `h_` for the home team and `a_` for the away team.
+
+## Building the predictors
+
+Early in a season a team has played only a few games, so we add **10 games of .500 ball** (5 wins, 5 losses,
+0 run differential) to every team. That keeps a 2–0 team from looking like a 1.000 team. In the same way each
+starter gets **10 league-average innings** (ERA 4.20, WHIP 1.30, K−BB% 13%) added to his prior season, so a
+pitcher with a tiny or missing prior season counts as about average. These are data-preparation choices,
+like filling in missing values.
+
+```{r features}
+make_features <- function(d) {
+  d$home_win <- as.numeric(d$hs > d$as)
+  wp  <- function(W, G) (W + 5) / (G + 10)                       # win % with 10 games of .500 added
+  rd  <- function(RD, G) RD / (G + 10)                           # run differential per game, same padding
+  l10 <- function(w, n) ifelse(n == 0, 0.5, w / n)               # last-10 win %
+  d$d_wpct <- wp(d$h_W, d$h_G) - wp(d$a_W, d$a_G)
+  d$d_rdpg <- rd(d$h_RD, d$h_G) - rd(d$a_RD, d$a_G)
+  d$d_l10  <- l10(d$h_L10w, d$h_L10n) - l10(d$a_L10w, d$a_L10n)
+  for (s in c("h", "a")) {
+    g <- function(col) d[[paste0(s, "_p_", col)]]
+    outs <- g("outs") + 30                                        # + 10 league-average innings
+    d[[paste0(s, "_sp_era")]]  <- 27 * (g("er") + 4.20 * 10 / 9) / outs
+    d[[paste0(s, "_sp_whip")]] <- (g("hbb") + 1.30 * 10) / (outs / 3)
+    d[[paste0(s, "_sp_kbb")]]  <- (g("kmbb") + 0.13 * 43) / (g("bf") + 43)
+  }
+  d$HomeWin <- factor(ifelse(d$home_win == 1, "win", "loss"), levels = c("loss", "win"))
+  d
+}
+train_all <- make_features(train_all)
+test_df   <- make_features(test_df)
+
+preds <- c("d_wpct", "d_rdpg", "d_l10",
+           "h_sp_era", "h_sp_whip", "h_sp_kbb", "a_sp_era", "a_sp_whip", "a_sp_kbb")
+summary(train_all[, preds])
+mean(train_all$home_win)   # home-field edge
+round(cor(train_all[, preds], train_all$home_win), 3)
+```
+
+## Kalshi's implied probability
+
+The price we use is the **midpoint of the bid and ask** an hour before first pitch. If there was no real quote
+(spread wider than 10¢) we use the last trade.
+
+A pre-game MLB price is almost never outside 20–85%. A few games were delayed, and our "hour before" snapshot
+then caught the game already in progress (for example a 99¢ price). We drop games whose price is outside
+20–85%, since those are not pre-game prices.
+
+```{r kalshi}
+test_df$quoted   <- (test_df$k_ask - test_df$k_bid) <= 0.10
+test_df$kalshi_p <- ifelse(test_df$quoted, (test_df$k_bid + test_df$k_ask) / 2, test_df$k_last)
+test_df$ask_home <- test_df$k_ask              # price to buy "home team wins"
+test_df$ask_away <- 1 - test_df$k_bid          # price to buy "home team loses" (Kalshi's "No")
+
+# Sanity check: does the Kalshi settlement agree with the score?
+mean((test_df$k_result == "yes") == (test_df$home_win == 1))
+
+drop <- is.na(test_df$kalshi_p) | test_df$kalshi_p < 0.20 | test_df$kalshi_p > 0.85
+test_df[drop, c("date", "away", "home", "k_bid", "k_ask", "k_last")]
+test_df <- test_df[!drop, ]
+c(test_games = nrow(test_df), with_real_quote = sum(test_df$quoted))
+```
+
+# 3. Training / validation split
+
+```{r split}
+set.seed(100)
+trn_idx <- sample(1:nrow(train_all), size = round(0.7 * nrow(train_all)), replace = FALSE)
+trn_df <- train_all[trn_idx, c("HomeWin", "home_win", preds)]
+val_df <- train_all[-trn_idx, c("HomeWin", "home_win", preds)]
+c(train = nrow(trn_df), validation = nrow(val_df))
+```
+
+The measures we report for every model, always on games the model did not train on:
+
+```{r measures}
+measures <- function(actual01, prob, cutoff = 0.5) {
+  pred <- ifelse(prob > cutoff, 1, 0)
+  TP <- sum(pred == 1 & actual01 == 1); TN <- sum(pred == 0 & actual01 == 0)
+  FP <- sum(pred == 1 & actual01 == 0); FN <- sum(pred == 0 & actual01 == 1)
+  auc_val <- if (length(unique(prob)) > 1)
+    as.numeric(auc(roc(actual01, prob, levels = c(0, 1), direction = "<", quiet = TRUE))) else 0.5
+  c(Misclassification = (FP + FN) / length(actual01),
+    Sensitivity = TP / (TP + FN),       # home wins we called correctly
+    Specificity = TN / (TN + FP),       # home losses we called correctly
+    AUC = auc_val,
+    RMSE_prob = sqrt(mean((actual01 - prob)^2)))
+}
+```
+
+# 4. Fit and compare models
+
+## Baseline: always pick the home team
+
+The simplest guess gives every home team the training set's home win rate.
+
+```{r baseline}
+p_base <- mean(trn_df$home_win)
+p_base
+```
+
+## Logistic regression with BIC stepwise selection
+
+```{r logistic}
+full <- glm(home_win ~ . - HomeWin, data = trn_df, family = "binomial")
+null <- glm(home_win ~ 1, data = trn_df, family = "binomial")
+m.bic <- step(null, scope = list(lower = null, upper = formula(full)), direction = "both",
+              trace = 0, k = log(nrow(trn_df)))
+summary(m.bic)$coefficients
+p_val_logit <- predict(m.bic, newdata = val_df, type = "response")
+```
+
+Reading the coefficients the course way: `exp(beta)` is the **odds multiplier** for a one-unit increase,
+holding the other predictors constant. A one-unit change in a win-% difference is huge (from 0 to 1.000), so
+the last column also shows the change for a **0.05** step (about 8 more wins over a season) where that is
+the natural scale.
+
+```{r odds}
+b <- coef(m.bic)
+round(cbind(beta = b, odds_multiplier = exp(b), pct_change_in_odds = 100 * (exp(b) - 1),
+            pct_change_per_0.05 = 100 * (exp(0.05 * b) - 1)), 3)
+```
+
+## Classification tree (Gini), pruned by cross-validation
+
+```{r tree}
+if (use_tree_pkg) {
+  tree1 <- tree(HomeWin ~ . - home_win, data = trn_df, split = "gini")
+  set.seed(200)
+  cv.out <- cv.tree(tree1, FUN = prune.misclass, K = 5)
+  bs <- cv.out$size[cv.out$dev == min(cv.out$dev)]
+  tree_size <- max(2, min(bs))
+  tree2 <- prune.tree(tree1, best = tree_size, method = "misclass")
+  p_val_tree <- predict(tree2, newdata = val_df)[, "win"]
+} else {
+  set.seed(200)
+  tree1 <- rpart(HomeWin ~ . - home_win, data = trn_df, method = "class",
+                 parms = list(split = "gini"), control = rpart.control(cp = 0.0005, xval = 5))
+  best_cp <- tree1$cptable[which.min(tree1$cptable[, "xerror"]), "CP"]
+  tree2 <- prune(tree1, cp = best_cp)
+  tree_size <- sum(tree2$frame$var == "<leaf>")
+  p_val_tree <- predict(tree2, newdata = val_df, type = "prob")[, "win"]
+}
+c(terminal_nodes = tree_size)
+```
+
+A tree with only a handful of leaves is normal here: single-game baseball outcomes are so noisy that
+cross-validation keeps few splits.
+
+## Random forest
+
+```{r rf, fig.height=4.5}
+set.seed(100)
+rf <- randomForest(HomeWin ~ . - home_win, data = trn_df, ntree = 500, mtry = 3,
+                   nodesize = 50, importance = TRUE)
+p_val_rf <- predict(rf, newdata = val_df, type = "prob")[, "win"]
+varImpPlot(rf, type = 2, main = "Random forest: variable importance (mean decrease in Gini)")
+```
+
+`nodesize = 50` stops each tree from splitting down to single games, which otherwise makes the forest's
+probabilities swing to 0 or 1 on noise.
+
+## Boosting
+
+```{r gbm}
+set.seed(100)
+invisible(capture.output(   # hides gbm's "CV: 1 ... CV: 5" progress lines
+boost <- gbm(home_win ~ ., data = trn_df[, c("home_win", preds)],
+             distribution = "bernoulli", n.trees = 3000, shrinkage = 0.005,
+             interaction.depth = 2, bag.fraction = 0.5, cv.folds = 5, n.cores = 1, verbose = FALSE)))
+best_n <- gbm.perf(boost, method = "cv", plot.it = FALSE)
+best_n
+p_val_gbm <- predict(boost, newdata = val_df, n.trees = best_n, type = "response")
+```
+
+## Validation scorecard
+
+```{r val-table}
+val_tab <- rbind(
+  "Home team always (baseline)" = measures(val_df$home_win, rep(p_base, nrow(val_df))),
+  "Logistic (BIC)"      = measures(val_df$home_win, p_val_logit),
+  "Classification tree" = measures(val_df$home_win, p_val_tree),
+  "Random forest"       = measures(val_df$home_win, p_val_rf),
+  "Boosting (gbm)"      = measures(val_df$home_win, p_val_gbm))
+round(val_tab, 3)
+best_model <- rownames(val_tab)[-1][which.max(val_tab[-1, "AUC"])]
+best_model
+```
+
+We pick the model with the **highest validation AUC**, because AUC grades how well the probabilities rank
+every game, not just one cutoff. (The baseline's sensitivity is 1 and specificity 0 because a constant
+54% always says "home wins".)
+
+```{r val-roc, fig.height=5}
+r_logit <- roc(val_df$home_win, p_val_logit, levels = c(0, 1), direction = "<", quiet = TRUE)
+r_rf    <- roc(val_df$home_win, p_val_rf,    levels = c(0, 1), direction = "<", quiet = TRUE)
+r_gbm   <- roc(val_df$home_win, p_val_gbm,   levels = c(0, 1), direction = "<", quiet = TRUE)
+plot(r_logit, col = "#d0642c", lwd = 2, legacy.axes = TRUE, main = "Validation ROC curves")
+plot(r_rf,  col = "#2a9d8f", lwd = 2, add = TRUE)
+plot(r_gbm, col = "#6a4c93", lwd = 2, add = TRUE)
+abline(0, 1, lty = 3, col = "grey50")
+legend("bottomright", lwd = 2, col = c("#d0642c", "#2a9d8f", "#6a4c93"),
+       legend = c("Logistic (BIC)", "Random forest", "Boosting"))
+```
+
+# 5. The test: our models vs. Kalshi
+
+Every model, and Kalshi, now predicts the same **`r nrow(test_df)` games** from Aug 15, 2026 to the end of the
+regular season.
+
+```{r test-preds}
+test_df$p_logit <- predict(m.bic, newdata = test_df, type = "response")
+test_df$p_tree  <- if (use_tree_pkg) predict(tree2, newdata = test_df)[, "win"] else
+                     predict(tree2, newdata = test_df, type = "prob")[, "win"]
+test_df$p_rf    <- predict(rf, newdata = test_df, type = "prob")[, "win"]
+test_df$p_gbm   <- predict(boost, newdata = test_df, n.trees = best_n, type = "response")
+pcol <- c("Logistic (BIC)" = "p_logit", "Classification tree" = "p_tree",
+          "Random forest" = "p_rf", "Boosting (gbm)" = "p_gbm")
+test_df$p_model <- test_df[[pcol[best_model]]]
+
+test_tab <- rbind(
+  "Kalshi market price" = measures(test_df$home_win, test_df$kalshi_p),
+  t(sapply(pcol, function(cc) measures(test_df$home_win, test_df[[cc]]))),
+  "Home team always (baseline)" = measures(test_df$home_win, rep(p_base, nrow(test_df))))
+round(test_tab, 3)
+```
+
+```{r roc-plot, fig.height=5.2}
+r_k <- roc(test_df$home_win, test_df$kalshi_p, levels = c(0, 1), direction = "<", quiet = TRUE)
+r_m <- roc(test_df$home_win, test_df$p_model,  levels = c(0, 1), direction = "<", quiet = TRUE)
+plot(r_k, col = "#1f5aa6", lwd = 2, legacy.axes = TRUE,
+     main = "ROC on the 2026 test games: Kalshi vs. our best model")
+plot(r_m, col = "#d0642c", lwd = 2, add = TRUE)
+abline(0, 1, lty = 3, col = "grey50")
+legend("bottomright", lwd = 2, col = c("#1f5aa6", "#d0642c"),
+       legend = c(paste0("Kalshi  (AUC ", f3(auc(r_k)), ")"),
+                  paste0(best_model, "  (AUC ", f3(auc(r_m)), ")")))
+```
+
+**How different are the two sets of probabilities?**
+
+```{r compare-scatter, fig.height=5.2, fig.width=6.5}
+plot(test_df$kalshi_p, test_df$p_model, pch = 19, col = adjustcolor("#444444", 0.45),
+     xlab = "Kalshi: home win probability", ylab = paste0(best_model, ": home win probability"),
+     main = "Each dot is one 2026 test game", xlim = c(0.2, 0.85), ylim = c(0.2, 0.85))
+abline(0, 1, col = "#d0642c", lwd = 2)
+c(correlation = cor(test_df$kalshi_p, test_df$p_model),
+  sd_kalshi = sd(test_df$kalshi_p), sd_model = sd(test_df$p_model))
+```
+
+The market's probabilities are **more spread out** than ours. Kalshi knows things our model does not, such as
+the actual lineup, the starter's current-season form, bullpen rest and injuries, so it is willing to make
+stronger calls.
+
+## Is the gap in RMSE real? The bootstrap
+
+We resample the test games **with replacement** 2,000 times and recompute *RMSE(model) − RMSE(Kalshi)*
+each time. The spread of those differences shows how much the gap could move by luck alone.
+
+```{r boot-rmse}
+set.seed(491)
+B <- 2000
+diff_rmse <- numeric(B)
+for (b in 1:B) {
+  i <- sample(1:nrow(test_df), replace = TRUE)
+  diff_rmse[b] <- sqrt(mean((test_df$home_win[i] - test_df$p_model[i])^2)) -
+                  sqrt(mean((test_df$home_win[i] - test_df$kalshi_p[i])^2))
+}
+boot_rmse <- c(observed = sqrt(mean((test_df$home_win - test_df$p_model)^2)) -
+                          sqrt(mean((test_df$home_win - test_df$kalshi_p)^2)),
+               bootstrap_SE = sd(diff_rmse),
+               share_of_resamples_model_better = mean(diff_rmse < 0))
+round(boot_rmse, 4)
+hist(diff_rmse, breaks = 40, col = "grey80", border = "white",
+     main = "Bootstrap: RMSE(model) minus RMSE(Kalshi)", xlab = "Below 0 = our model better")
+abline(v = 0, col = "#d0642c", lwd = 2)
+```
+
+# 6. Would betting on the disagreements have paid?
+
+This is the course's **expected-cost cutoff** applied to a bet. A "home wins" contract costs `ask_home` and
+pays $1 if the home team wins. With our probability *p*, the expected profit of buying it is
+
+$$ p \times \$1 - \text{ask} - \text{fee}. $$
+
+We buy only when that is above an **edge** threshold, and the same for the away side with 1 − *p*. Kalshi's
+trading fee per contract is about **7% × price × (1 − price)**, rounded up to the next cent. We use the **ask**
+(what we would actually pay), not the midpoint, one $1 contract per bet, and only games with a real quote.
+
+```{r backtest}
+fee <- function(price) ceiling(0.07 * price * (1 - price) * 100) / 100
+bt <- function(df, p, edge) {
+  ev_home <- p - df$ask_home - fee(df$ask_home)
+  ev_away <- (1 - p) - df$ask_away - fee(df$ask_away)
+  side <- ifelse(ev_home > edge & ev_home >= ev_away, "home",
+          ifelse(ev_away > edge, "away", "none"))
+  cost   <- ifelse(side == "home", df$ask_home + fee(df$ask_home),
+            ifelse(side == "away", df$ask_away + fee(df$ask_away), 0))
+  payoff <- ifelse(side == "home", df$home_win, ifelse(side == "away", 1 - df$home_win, 0))
+  data.frame(side, cost, profit = payoff - cost)
+}
+bt_df <- subset(test_df, quoted)
+edges <- c(0, 0.02, 0.04, 0.06, 0.08, 0.10)
+bt_tab <- t(sapply(edges, function(e) {
+  r <- bt(bt_df, bt_df$p_model, e); b <- r$side != "none"
+  c(edge = e, bets = sum(b), share_on_home = mean(r$side[b] == "home"),
+    win_rate = mean(r$profit[b] > 0), total_staked = sum(r$cost[b]),
+    total_profit = sum(r$profit[b]), ROI = sum(r$profit[b]) / sum(r$cost[b]))
+}))
+round(bt_tab, 3)
+```
+
+```{r boot-roi}
+# Bootstrap the ROI at a 4-cent edge
+r4 <- bt(bt_df, bt_df$p_model, 0.04); bets4 <- r4[r4$side != "none", ]
+set.seed(491)
+roi_b <- replicate(2000, { i <- sample(1:nrow(bets4), replace = TRUE)
+                           sum(bets4$profit[i]) / sum(bets4$cost[i]) })
+boot_roi <- c(bets = nrow(bets4), ROI = sum(bets4$profit) / sum(bets4$cost),
+              bootstrap_SE = sd(roi_b), share_of_resamples_profitable = mean(roi_b > 0))
+round(boot_roi, 3)
+hist(roi_b, breaks = 40, col = "grey80", border = "white",
+     main = "Bootstrap: ROI of the 4-cent-edge strategy", xlab = "Return on money staked")
+abline(v = 0, col = "#d0642c", lwd = 2)
+```
+
+# 7. Does Kalshi's price already contain our stats?
+
+Last check: put Kalshi's price **into** a logistic regression. If our model's probability still earns a place
+after Kalshi is in, our stats know something the market missed. Each probability enters as **log-odds**,
+log(p / (1 − p)), the scale logistic regression works on.
+
+```{r kalshi-input}
+logodds <- function(p) log(p / (1 - p))
+test_df$lo_kalshi <- logodds(test_df$kalshi_p)
+test_df$lo_model  <- logodds(test_df$p_model)
+
+set.seed(100)
+k_idx <- sample(1:nrow(test_df), size = round(0.7 * nrow(test_df)), replace = FALSE)
+k_trn <- test_df[k_idx, ]; k_val <- test_df[-k_idx, ]
+fit_k  <- glm(home_win ~ lo_kalshi,            data = k_trn, family = "binomial")
+fit_km <- glm(home_win ~ lo_kalshi + lo_model, data = k_trn, family = "binomial")
+fit_k_bic <- step(fit_km, scope = list(lower = ~ 1, upper = ~ lo_kalshi + lo_model),
+                  direction = "both", trace = 0, k = log(nrow(k_trn)))
+c(BIC_kalshi_only = BIC(fit_k), BIC_kalshi_plus_model = BIC(fit_km))
+formula(fit_k_bic)        # what BIC keeps
+summary(fit_km)$coefficients
+round(rbind("Kalshi only"    = measures(k_val$home_win, predict(fit_k,  k_val, type = "response")),
+            "Kalshi + model" = measures(k_val$home_win, predict(fit_km, k_val, type = "response"))), 3)
+```
+
+# 8. What it means
+
+```{r summary-numbers, include=FALSE}
+auc_k <- test_tab["Kalshi market price", "AUC"]; auc_m <- test_tab[best_model, "AUC"]
+rm_k  <- test_tab["Kalshi market price", "RMSE_prob"]; rm_m <- test_tab[best_model, "RMSE_prob"]
+mc_k  <- test_tab["Kalshi market price", "Misclassification"]; mc_m <- test_tab[best_model, "Misclassification"]
+kept  <- attr(terms(fit_k_bic), "term.labels")
+```
+
+* **Who predicted better?** On the `r nrow(test_df)` test games Kalshi had AUC **`r f3(auc_k)`**, RMSE
+  **`r f3(rm_k)`** and misclassification **`r pct(mc_k)`**. Our best model (`r best_model`) had AUC
+  **`r f3(auc_m)`**, RMSE **`r f3(rm_m)`** and misclassification **`r pct(mc_m)`**.
+  `r if (auc_k >= auc_m) "**Kalshi ranked the games better.**" else "**Our model ranked the games better on this sample**, but see the bootstrap before trusting it."`
+  In `r pct(boot_rmse["share_of_resamples_model_better"], 0)` of bootstrap resamples our model had the lower RMSE.
+* **Single MLB games are close to coin flips.** Neither the market nor the model often goes outside 35–70%,
+  and misclassification near 40% is normal. That is baseball, not a broken model.
+* **Betting:** at a 4-cent edge the strategy made `r nrow(bets4)` bets with an ROI of
+  **`r pct(boot_roi["ROI"])`** (bootstrap SE `r pct(boot_roi["bootstrap_SE"])`). With a sample this small and
+  fees on every trade, `r if (boot_roi["ROI"] > 0) "a positive ROI can easily be luck" else "a loss is the expected result against a liquid market"`.
+* **Kalshi as an input:** with Kalshi's price in the regression, BIC keeps
+  **`r paste(kept, collapse = " + ")`**. `r if (!"lo_model" %in% kept) "Our stat-based probability adds nothing the market had not already priced in. That is a real finding, not a failure: season stats and last year's pitcher numbers are public, and the market uses them." else "Our model adds information beyond Kalshi's price on this sample; a larger test would be needed to confirm it."`
+
+# 9. Assumptions and limitations
+
+* **Short test window.** Kalshi only serves old prices one market at a time, so we pulled **Aug 15 – end of the
+  2026 regular season**. A full season could differ.
+* **Training seasons.** 2020 (60-game season) is left out. 2024 was not in the Retrosheet mirror at the time
+  of the pull, so the model trains on 2015–2019, 2021–2023 and 2025.
+* **Pitchers use last season only**, in both training and test, so a starter's current-season form is not in
+  the model. Rookies and pitchers with no prior MLB season count as league average.
+* **"Pre-game price"** = last full hour before the scheduled start. Late lineup or pitcher changes after that
+  hour are not in it. Games whose price was outside 20–85% were dropped as delayed or in-progress.
+* **Padding choices** (10 games of .500, 10 league-average innings) are judgment calls, not fitted.
+* **Fees** use Kalshi's published taker formula for a single contract; larger orders round slightly
+  differently. Bets assume we could buy at the quoted ask.
+* **Not in the model:** lineups, bullpen rest, weather, park, injuries and travel. Adding current-season
+  pitcher stats and starting lineups is the most promising next step.
