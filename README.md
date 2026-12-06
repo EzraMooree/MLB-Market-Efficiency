@@ -4,6 +4,10 @@
 
 **Author:** Ezra Moore
 
+## View Full Research Report
+
+[**Click Here to View the Full Analysis**](https://ezramooree.github.io/MLB-Market-Efficiency/)
+
 ## Project Overview
 
 This independent baseball analytics project explores the relationship between traditional baseball performance statistics, machine learning, and prediction market efficiency.
